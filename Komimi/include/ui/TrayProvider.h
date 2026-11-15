@@ -42,10 +42,13 @@ private:
     LRESULT HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
 
     static HMENU BuildMenu(std::vector<MenuItem> const& items, std::vector<std::function<void()> const*>& actions);
-    bool AddIcon();
+    void AddIcon();      // (re)adds the icon with the full state; on failure retries on a timer
+    void Sync();         // pushes the current icon and tooltip to the tray
+    void LoadTrayIcon(); // loads the picture for the current scale and dimmed state into m_icon
     void UpdateIcon();
     RECT GetIconRect() const;
     NOTIFYICONDATAW BaseData() const;
+    NOTIFYICONDATAW FullData() const;
 
     HINSTANCE m_instance = nullptr;
     HWND m_hwnd = nullptr;
@@ -53,5 +56,5 @@ private:
     Callbacks m_callbacks;
     std::wstring m_tooltip;
     bool m_dimmed = false;
-    bool m_added = false;
+    bool m_added = false; // the tray accepted the icon
 };
