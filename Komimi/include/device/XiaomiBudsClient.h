@@ -32,8 +32,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cwctype>
 #include <deque>
+#include <format>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -56,6 +58,8 @@ public:
     std::function<void()> OnDisconnected;
     // Debugging: sent frames (outgoing = true) and received bytes exactly as they came from the socket
     std::function<void(bool outgoing, std::vector<uint8_t> const& bytes)> OnRawBytes;
+    // Debugging: what the client decided and why (service used, connect errors, first reply time)
+    std::function<void(std::wstring const&)> OnLog;
 
     ~XiaomiBudsClient() { Close(); }
 
@@ -63,7 +67,8 @@ public:
     // A device matches if the model is in its name or Xiaomi's RFCOMM service (FD2D) is in the Windows cache;
     // the cache needs no connection, so the search is fast and does not wake the earbuds.
     // Among several matches, a name match wins first, then a device connected right now.
-    static winrt::Windows::Foundation::IAsyncOperation<uint64_t> FindPairedAsync() {
+    static winrt::Windows::Foundation::IAsyncOperation<uint64_t> FindPairedAsync(
+            std::function<void(std::wstring const&)> log = {}) {
         using namespace winrt::Windows::Devices::Bluetooth;
         using namespace winrt::Windows::Devices::Bluetooth::Rfcomm;
         using namespace winrt::Windows::Devices::Enumeration;
@@ -89,19 +94,27 @@ public:
                     RfcommServiceId::FromUuid(C::SppMiuiUuid), BluetoothCacheMode::Cached);
                 bool hasXiaomiService = services.Services().Size() > 0;
 
+                bool connected = device.ConnectionStatus() == BluetoothConnectionStatus::Connected;
+                int score = -1;
                 if (nameMatches || hasXiaomiService) {
-                    int score = (nameMatches ? 2 : 0) + (device.ConnectionStatus() == BluetoothConnectionStatus::Connected ? 1 : 0);
+                    score = (nameMatches ? 2 : 0) + (connected ? 1 : 0);
                     if (score > bestScore) {
                         bestScore = score;
                         best = device.BluetoothAddress();
                     }
                 }
+                if (log) {
+                    log(std::format(L"Paired: {:012X} '{}' name match {}, FD2D cached {}, connected {}, score {}",
+                        device.BluetoothAddress(), device.Name().c_str(), nameMatches, hasXiaomiService, connected, score));
+                }
                 device.Close();
             }
-            catch (winrt::hresult_error const&) {
+            catch (winrt::hresult_error const& ex) {
                 // The device does not respond or access is denied: just skip it
+                if (log) log(std::format(L"Paired: {} skipped: {}", info.Name().c_str(), ex.message().c_str()));
             }
         }
+        if (log) log(std::format(L"Paired search result: {:012X} (score {})", best, bestScore));
         co_return best;
     }
 
@@ -118,13 +131,18 @@ public:
 
         try {
             auto device = co_await BluetoothDevice::FromBluetoothAddressAsync(address);
-            if (!device) co_return false;
+            if (!device) {
+                Trace(L"RFCOMM: device not found by address");
+                co_return false;
+            }
 
             RfcommDeviceService service{ nullptr };
             const std::array<winrt::guid, 2> ids{ C::SppMiuiUuid, C::SppUuid };
             for (auto const& uuid : ids) {
                 auto res = co_await device.GetRfcommServicesForIdAsync(
                     RfcommServiceId::FromUuid(uuid), BluetoothCacheMode::Uncached);
+                Trace(std::format(L"RFCOMM: service {} -> error {}, {} found", winrt::to_hstring(uuid).c_str(),
+                    static_cast<int>(res.Error()), res.Services().Size()));
                 if (res.Services().Size() > 0) { service = res.Services().GetAt(0); break; }
             }
             if (!service) co_return false;
@@ -132,6 +150,7 @@ public:
             StreamSocket socket;
             // Throws if the earbuds are unavailable (for example, in the case)
             co_await socket.ConnectAsync(service.ConnectionHostName(), service.ConnectionServiceName());
+            Trace(std::format(L"RFCOMM: socket open on {}", winrt::to_hstring(service.ServiceId().Uuid()).c_str()));
 
             {
                 std::lock_guard lock(m_mutex);
@@ -139,10 +158,13 @@ public:
                 m_writer = DataWriter(socket.OutputStream());
                 m_queue.clear();
             }
+            m_openedAt = std::chrono::steady_clock::now();
+            m_awaitingFirstReply = true;
             m_connected = true;
             ReadLoop(socket, ++m_generation);
         }
-        catch (winrt::hresult_error const&) {
+        catch (winrt::hresult_error const& ex) {
+            Trace(std::format(L"RFCOMM: connect failed: 0x{:08X} {}", static_cast<uint32_t>(ex.code()), ex.message().c_str()));
             Close();
             co_return false;
         }
@@ -200,15 +222,27 @@ private:
             reader.InputStreamOptions(InputStreamOptions::Partial);
             for (;;) {
                 uint32_t n = co_await reader.LoadAsync(1024);
-                if (n == 0) break;
+                if (n == 0) {
+                    Trace(L"RFCOMM: read returned 0 bytes (closed by the earbuds)");
+                    break;
+                }
+                if (generation == m_generation && m_awaitingFirstReply.exchange(false)) {
+                    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - m_openedAt).count();
+                    Trace(std::format(L"RFCOMM: first bytes {} ms after the socket opened", ms));
+                }
                 std::vector<uint8_t> buf(n);
                 reader.ReadBytes(buf);
                 if (OnRawBytes) OnRawBytes(false, buf);
                 for (auto& p : framer.Feed(buf)) Handle(p);
             }
         }
+        catch (winrt::hresult_error const& ex) {
+            Trace(std::format(L"RFCOMM: read failed: 0x{:08X} {}", static_cast<uint32_t>(ex.code()), ex.message().c_str()));
+        }
         catch (...) {}
-        if (generation == m_generation && m_connected.exchange(false) && OnDisconnected) OnDisconnected();
+        bool current = generation == m_generation;
+        if (!current) Trace(L"RFCOMM: old read loop ended (connection replaced or closed by us)");
+        if (current && m_connected.exchange(false) && OnDisconnected) OnDisconnected();
     }
 
     void Handle(XiaomiMma::Packet const& p) {
@@ -263,6 +297,12 @@ private:
                 writer.WriteBytes(frame);
                 co_await writer.StoreAsync();
             }
+            catch (winrt::hresult_error const& ex) {
+                // The read loop is not told: the socket may stay "connected" with writes going nowhere
+                Trace(std::format(L"RFCOMM: write failed: 0x{:08X} {}", static_cast<uint32_t>(ex.code()), ex.message().c_str()));
+                std::lock_guard lock(m_mutex);
+                m_queue.clear(); m_writing = false; co_return;
+            }
             catch (...) {
                 std::lock_guard lock(m_mutex);
                 m_queue.clear(); m_writing = false; co_return;
@@ -271,6 +311,10 @@ private:
     }
 
     uint8_t NextSn() { return uint8_t(++m_sn); }
+    void Trace(std::wstring const& text) { if (OnLog) OnLog(text); }
+
+    std::chrono::steady_clock::time_point m_openedAt{};
+    std::atomic<bool> m_awaitingFirstReply{ false };
 
     winrt::Windows::Networking::Sockets::StreamSocket m_socket{ nullptr };
     winrt::Windows::Storage::Streams::DataWriter m_writer{ nullptr };

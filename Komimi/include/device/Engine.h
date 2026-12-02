@@ -3,6 +3,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Devices.Bluetooth.h>
 #include <winrt/Windows.Devices.Radios.h>
@@ -69,7 +70,7 @@ private:
     winrt::fire_and_forget WatchDeviceAsync();
     void WatchRadio();
     bool CanAutoConnect() const;
-    void SetLink(LinkState link);
+    void SetLink(LinkState link, std::wstring_view reason); // the reason only goes to the log
     void FinishAncRequest(bool ok);
     void FinishEqRequest(bool ok);
     void NotifyChanged();

@@ -83,8 +83,10 @@ namespace {
         }
 
         auto enumerator = winrt::create_instance<IMMDeviceEnumerator>(__uuidof(MMDeviceEnumerator));
+        auto filters = AudioFilters(*container);
+        if (filters.empty()) Log(L"Bluetooth audio: no audio driver interfaces in the device's container");
         std::vector<std::wstring> done; // a driver may have several interfaces, one request per driver is enough
-        for (auto const& filter : AudioFilters(*container)) {
+        for (auto const& filter : filters) {
             if (std::find(done.begin(), done.end(), filter.instanceId) != done.end()) continue;
 
             // The audio stack names a KS filter "{2}." + its interface path

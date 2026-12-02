@@ -34,6 +34,21 @@ namespace {
         if (co_await Radio::RequestAccessAsync() != RadioAccessStatus::Allowed) co_return false;
         co_return co_await radio.SetStateAsync(RadioState::On) == RadioAccessStatus::Allowed;
     }
+
+    wchar_t const* LinkName(LinkState link) {
+        switch (link) {
+        case LinkState::Disconnected: return L"Disconnected";
+        case LinkState::Connecting:   return L"Connecting";
+        case LinkState::Connected:    return L"Connected";
+        case LinkState::NotFound:     return L"NotFound";
+        }
+        return L"?";
+    }
+
+    wchar_t const* AclName(BluetoothDevice const& device) {
+        if (!device) return L"unknown";
+        return device.ConnectionStatus() == BluetoothConnectionStatus::Connected ? L"connected" : L"disconnected";
+    }
 }
 
 Engine::Engine(winrt::Windows::System::DispatcherQueue uiQueue)
@@ -97,10 +112,11 @@ Engine::Engine(winrt::Windows::System::DispatcherQueue uiQueue)
         for (uint8_t b : bytes) hex += std::format(L"{:02X} ", b);
         Log(L"{} {}", outgoing ? L">>" : L"<<", hex);
     };
+    m_client->OnLog = [](std::wstring const& text) { Log(L"{}", text); };
     m_client->OnDisconnected = [queue, this] {
         queue.TryEnqueue([this] {
-            Log(L"Earbuds disconnected");
-            SetLink(LinkState::Disconnected);
+            Log(L"Earbuds disconnected (ACL {})", AclName(m_device));
+            SetLink(LinkState::Disconnected, L"RFCOMM socket closed");
         });
     };
 
@@ -111,7 +127,10 @@ Engine::Engine(winrt::Windows::System::DispatcherQueue uiQueue)
     m_autoConnect.Interval(kAutoConnectDelay);
     m_autoConnect.IsRepeating(false);
     m_autoConnect.Tick([this](auto&&, auto&&) {
-        if (CanAutoConnect()) ConnectAsync();
+        bool go = CanAutoConnect();
+        Log(L"Auto-connect timer: link {}, user disconnected {} -> {}", LinkName(m_state.link), m_userDisconnected,
+            go ? L"connecting" : L"skipped");
+        if (go) ConnectAsync();
     });
 
     m_ancTimeout.Tick([this](auto&&, auto&&) {
@@ -159,12 +178,13 @@ void Engine::Disconnect() {
     m_autoConnect.Stop();
     m_client->Close(); // does not call OnDisconnected
     try {
-        BluetoothAudio::Disconnect(m_deviceAddress);
+        int profiles = BluetoothAudio::Disconnect(m_deviceAddress);
+        Log(L"Bluetooth audio disconnect reached {} profile(s)", profiles);
     }
     catch (winrt::hresult_error const& ex) {
         Log(L"Bluetooth audio disconnect error: {}", ex.message().c_str());
     }
-    SetLink(LinkState::Disconnected);
+    SetLink(LinkState::Disconnected, L"user pressed Disconnect");
 }
 
 bool Engine::CanAutoConnect() const {
@@ -172,9 +192,14 @@ bool Engine::CanAutoConnect() const {
 }
 
 winrt::fire_and_forget Engine::ConnectAsync(bool userRequest) {
-    if (m_state.link == LinkState::Connecting) co_return;
+    if (m_state.link == LinkState::Connecting) {
+        Log(L"Connect ({}) ignored: an attempt is already running", userRequest ? L"user" : L"auto");
+        co_return;
+    }
+    Log(L"Connect ({}): ACL {}, user disconnected {}, retried {}", userRequest ? L"user" : L"auto",
+        AclName(m_device), m_userDisconnected, m_retriedConnect);
     if (m_state.error == EngineError::BluetoothOff) m_state.error = EngineError::None;
-    SetLink(LinkState::Connecting);
+    SetLink(LinkState::Connecting, userRequest ? L"user asked to connect" : L"automatic attempt");
 
     if (!m_radio) {
         try {
@@ -205,7 +230,7 @@ winrt::fire_and_forget Engine::ConnectAsync(bool userRequest) {
         if (!on) {
             Log(L"Bluetooth is off");
             m_state.error = EngineError::BluetoothOff;
-            SetLink(LinkState::NotFound);
+            SetLink(LinkState::NotFound, L"Bluetooth is off");
             co_return;
         }
     }
@@ -214,7 +239,7 @@ winrt::fire_and_forget Engine::ConnectAsync(bool userRequest) {
     if (!m_deviceAddress) {
         uint64_t found = 0;
         try {
-            found = co_await XiaomiBudsClient::FindPairedAsync();
+            found = co_await XiaomiBudsClient::FindPairedAsync([](std::wstring const& text) { Log(L"{}", text); });
         }
         catch (winrt::hresult_error const& ex) {
             Log(L"Device search error: {}", ex.message().c_str());
@@ -223,7 +248,7 @@ winrt::fire_and_forget Engine::ConnectAsync(bool userRequest) {
 
         if (!found) {
             Log(L"No paired earbuds found");
-            SetLink(LinkState::NotFound);
+            SetLink(LinkState::NotFound, L"no paired earbuds");
             co_return;
         }
         Log(L"Found earbuds: {:012X}", found);
@@ -233,15 +258,21 @@ winrt::fire_and_forget Engine::ConnectAsync(bool userRequest) {
 
     // After Disconnect (ours or in Windows settings) Windows does not bring the audio back by itself.
     // Ask it to, the same as Connect in Bluetooth settings; for connected earbuds this changes nothing.
-    if (userRequest && !(m_device && m_device.ConnectionStatus() == BluetoothConnectionStatus::Connected)) {
-        try {
-            if (BluetoothAudio::Connect(m_deviceAddress) > 0) {
-                co_await winrt::resume_after(kAutoConnectDelay);
-                co_await winrt::resume_foreground(m_uiQueue);
+    if (userRequest) {
+        bool aclConnected = m_device && m_device.ConnectionStatus() == BluetoothConnectionStatus::Connected;
+        Log(L"Bluetooth audio connect: ACL {} -> {}", AclName(m_device), aclConnected ? L"skipped" : L"requesting");
+        if (!aclConnected) {
+            try {
+                int profiles = BluetoothAudio::Connect(m_deviceAddress);
+                Log(L"Bluetooth audio connect reached {} profile(s)", profiles);
+                if (profiles > 0) {
+                    co_await winrt::resume_after(kAutoConnectDelay);
+                    co_await winrt::resume_foreground(m_uiQueue);
+                }
             }
-        }
-        catch (winrt::hresult_error const& ex) {
-            Log(L"Bluetooth audio connect error: {}", ex.message().c_str());
+            catch (winrt::hresult_error const& ex) {
+                Log(L"Bluetooth audio connect error: {}", ex.message().c_str());
+            }
         }
     }
 
@@ -255,7 +286,7 @@ winrt::fire_and_forget Engine::ConnectAsync(bool userRequest) {
     co_await winrt::resume_foreground(m_uiQueue);
 
     Log(L"Connect: {}", ok ? L"ok" : L"failed");
-    SetLink(ok ? LinkState::Connected : LinkState::NotFound);
+    SetLink(ok ? LinkState::Connected : LinkState::NotFound, ok ? L"RFCOMM socket opened" : L"RFCOMM did not open");
 
     // Windows considers the earbuds connected but RFCOMM did not open: usually the channel
     // has not been released yet (for example, the previous copy of the app has just closed it).
@@ -265,8 +296,12 @@ winrt::fire_and_forget Engine::ConnectAsync(bool userRequest) {
         m_retriedConnect = false;
     }
     else if (audioConnected && !m_retriedConnect) {
+        Log(L"Retrying once in {} ms", kAutoConnectDelay.count());
         m_retriedConnect = true;
         m_autoConnect.Start();
+    }
+    else {
+        Log(L"No retry: ACL {}, already retried {}", AclName(m_device), m_retriedConnect);
     }
 }
 
@@ -282,13 +317,15 @@ winrt::fire_and_forget Engine::WatchDeviceAsync() {
     if (!device) co_return;
 
     m_device = device;
+    Log(L"Watching the device: '{}', ACL {}", m_device.Name().c_str(), AclName(m_device));
     auto queue = m_uiQueue;
     m_deviceStatusToken = m_device.ConnectionStatusChanged([queue, this](BluetoothDevice const& sender, auto&&) {
-        if (sender.ConnectionStatus() != BluetoothConnectionStatus::Connected) return;
-        queue.TryEnqueue([this] {
-            if (!CanAutoConnect()) return;
-            Log(L"Earbuds connected to Windows, connecting RFCOMM");
-            m_autoConnect.Start();
+        bool connected = sender.ConnectionStatus() == BluetoothConnectionStatus::Connected;
+        queue.TryEnqueue([this, connected] {
+            bool go = connected && CanAutoConnect();
+            Log(L"Windows: ACL {} (link {}, user disconnected {}) -> {}", connected ? L"connected" : L"disconnected",
+                LinkName(m_state.link), m_userDisconnected, go ? L"auto-connect in 1.5 s" : L"ignored");
+            if (go) m_autoConnect.Start();
         });
     });
 }
@@ -300,6 +337,8 @@ void Engine::WatchRadio() {
     m_radioStateToken = m_radio.StateChanged([queue, this](Radio const& sender, auto&&) {
         bool on = sender.State() == RadioState::On;
         queue.TryEnqueue([this, on] {
+            Log(L"Windows: Bluetooth {} (link {}, user disconnected {})", on ? L"on" : L"off",
+                LinkName(m_state.link), m_userDisconnected);
             if (!on) {
                 if (m_state.link == LinkState::Connecting) return; // our own attempt deals with it
                 m_state.error = EngineError::BluetoothOff;
@@ -387,7 +426,8 @@ void Engine::FinishAncRequest(bool ok) {
     }
 }
 
-void Engine::SetLink(LinkState link) {
+void Engine::SetLink(LinkState link, std::wstring_view reason) {
+    Log(L"Link {} -> {}: {}", LinkName(m_state.link), LinkName(link), reason);
     m_state.link = link;
     if (link == LinkState::Connected) {
         m_state.error = EngineError::None;
