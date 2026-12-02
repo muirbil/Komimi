@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -70,6 +71,9 @@ private:
     winrt::Windows::Foundation::IAsyncAction WatchDeviceAsync();
     void WatchRadio();
     bool CanAutoConnect() const;
+    void StartAutoConnect(std::chrono::milliseconds delay);
+    void ScheduleRetry(std::wstring_view why); // the next automatic attempt with a growing delay, up to a limit
+    void ResetRetries(std::wstring_view why);
     void SetLink(LinkState link, std::wstring_view reason); // the reason only goes to the log
     void FinishAncRequest(bool ok);
     void FinishEqRequest(bool ok);
@@ -85,7 +89,7 @@ private:
     std::optional<BudsConstants::Xiaomi::Buds6Lite::AncModes> m_confirmedAnc;
     AncLevels m_confirmedLevels;
     std::optional<XiaomiMma::EqPreset> m_confirmedEq;
-    bool m_retriedConnect = false;
+    int m_retryCount = 0; // automatic attempts in a row that failed while Windows had the earbuds connected
     // Disconnect() was pressed and Windows has not let go of the earbuds yet: no automatic reconnects.
     // Cleared when Windows reports them disconnected, after that automatic attempts follow Windows.
     bool m_userDisconnected = false;

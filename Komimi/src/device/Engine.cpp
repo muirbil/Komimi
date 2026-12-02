@@ -17,6 +17,10 @@ namespace {
     constexpr auto kAncResponseTimeout = 3s;
     // Windows reports the connection before the earbuds are ready to accept RFCOMM
     constexpr auto kAutoConnectDelay = 1500ms;
+    // Failed automatic attempts are repeated after 1.5, 3, 6, 12, 24 and 30 s, then the engine
+    // waits for the next change reported by Windows
+    constexpr int kMaxRetries = 6;
+    constexpr std::chrono::milliseconds kMaxRetryDelay = 30s;
     // A freshly turned on adapter needs a moment before it can open connections
     constexpr auto kBluetoothStartDelay = 2s;
 
@@ -166,6 +170,7 @@ void Engine::Initialize() {
 
 void Engine::Reconnect() {
     m_userDisconnected = false;
+    ResetRetries(L"user asked to connect");
     ConnectAsync(true);
 }
 
@@ -191,13 +196,35 @@ bool Engine::CanAutoConnect() const {
     return !m_userDisconnected && (m_state.link == LinkState::NotFound || m_state.link == LinkState::Disconnected);
 }
 
+void Engine::StartAutoConnect(std::chrono::milliseconds delay) {
+    m_autoConnect.Stop();
+    m_autoConnect.Interval(delay);
+    m_autoConnect.Start();
+}
+
+void Engine::ScheduleRetry(std::wstring_view why) {
+    if (m_retryCount >= kMaxRetries) {
+        Log(L"No retry after {}: {} attempts failed, waiting for Windows", why, m_retryCount);
+        return;
+    }
+    auto delay = std::min<std::chrono::milliseconds>(kAutoConnectDelay * (1 << m_retryCount), kMaxRetryDelay);
+    ++m_retryCount;
+    Log(L"Retry {}/{} in {} ms after {}", m_retryCount, kMaxRetries, delay.count(), why);
+    StartAutoConnect(delay);
+}
+
+void Engine::ResetRetries(std::wstring_view why) {
+    if (m_retryCount) Log(L"Retry count reset: {}", why);
+    m_retryCount = 0;
+}
+
 winrt::fire_and_forget Engine::ConnectAsync(bool userRequest) {
     if (m_state.link == LinkState::Connecting) {
         Log(L"Connect ({}) ignored: an attempt is already running", userRequest ? L"user" : L"auto");
         co_return;
     }
-    Log(L"Connect ({}): ACL {}, user disconnected {}, retried {}", userRequest ? L"user" : L"auto",
-        AclName(m_device), m_userDisconnected, m_retriedConnect);
+    Log(L"Connect ({}): ACL {}, user disconnected {}, retries {}", userRequest ? L"user" : L"auto",
+        AclName(m_device), m_userDisconnected, m_retryCount);
     if (m_state.error == EngineError::BluetoothOff) m_state.error = EngineError::None;
     SetLink(LinkState::Connecting, userRequest ? L"user asked to connect" : L"automatic attempt");
 
@@ -297,20 +324,18 @@ winrt::fire_and_forget Engine::ConnectAsync(bool userRequest) {
     Log(L"Connect: {}", ok ? L"ok" : L"failed");
     SetLink(ok ? LinkState::Connected : LinkState::NotFound, ok ? L"RFCOMM socket opened" : L"RFCOMM did not open");
 
-    // Windows considers the earbuds connected but RFCOMM did not open: usually the channel
-    // has not been released yet (for example, the previous copy of the app has just closed it).
-    // Try again, but only once in a row, to avoid looping.
-    bool audioConnected = m_device && m_device.ConnectionStatus() == BluetoothConnectionStatus::Connected;
+    // Windows considers the earbuds connected but RFCOMM did not open: the channel has not been
+    // released yet (the previous copy of the app has just closed it) or the earbuds are still
+    // settling after leaving the case. Try again with a growing delay, up to a limit.
+    bool aclConnected = m_device && m_device.ConnectionStatus() == BluetoothConnectionStatus::Connected;
     if (ok) {
-        m_retriedConnect = false;
+        ResetRetries(L"connected");
     }
-    else if (audioConnected && !m_retriedConnect) {
-        Log(L"Retrying once in {} ms", kAutoConnectDelay.count());
-        m_retriedConnect = true;
-        m_autoConnect.Start();
+    else if (aclConnected) {
+        ScheduleRetry(L"RFCOMM did not open");
     }
     else {
-        Log(L"No retry: ACL {}, already retried {}", AclName(m_device), m_retriedConnect);
+        Log(L"No retry: ACL {}", AclName(m_device));
     }
 }
 
@@ -338,10 +363,16 @@ winrt::Windows::Foundation::IAsyncAction Engine::WatchDeviceAsync() {
                 if (m_userDisconnected) Log(L"Windows disconnected the earbuds: clearing the user Disconnect");
                 m_userDisconnected = false;
             }
+            // A change reported by Windows starts the retry budget over. During an attempt that
+            // is all there is to do: if the attempt fails, it schedules the retry itself.
+            if (connected) ResetRetries(L"Windows connected the earbuds");
             bool go = connected && CanAutoConnect();
             Log(L"Windows: ACL {} (link {}, user disconnected {}) -> {}", connected ? L"connected" : L"disconnected",
-                LinkName(m_state.link), m_userDisconnected, go ? L"auto-connect in 1.5 s" : L"ignored");
-            if (go) m_autoConnect.Start();
+                LinkName(m_state.link), m_userDisconnected,
+                go ? L"auto-connect in 1.5 s"
+                : connected && m_state.link == LinkState::Connecting ? L"retry if the current attempt fails"
+                : L"ignored");
+            if (go) StartAutoConnect(kAutoConnectDelay);
         });
     });
 }
@@ -365,9 +396,10 @@ void Engine::WatchRadio() {
                 m_state.error = EngineError::None;
                 NotifyChanged();
             }
+            ResetRetries(L"Bluetooth turned on");
             if (!CanAutoConnect()) return;
             Log(L"Bluetooth turned on, connecting");
-            m_autoConnect.Start();
+            StartAutoConnect(kAutoConnectDelay);
         });
     });
 }
