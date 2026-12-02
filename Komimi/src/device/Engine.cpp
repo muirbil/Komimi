@@ -253,7 +253,16 @@ winrt::fire_and_forget Engine::ConnectAsync(bool userRequest) {
         }
         Log(L"Found earbuds: {:012X}", found);
         m_deviceAddress = found;
-        WatchDeviceAsync();
+        // Awaited: the check below needs to know whether Windows has the earbuds connected
+        co_await WatchDeviceAsync();
+        co_await winrt::resume_foreground(m_uiQueue);
+    }
+
+    // Automatic attempts only follow Windows. Opening RFCOMM pages the earbuds, so an attempt while
+    // Windows has them disconnected could pull them back after Disconnect or away from a phone.
+    if (!userRequest && m_device && m_device.ConnectionStatus() != BluetoothConnectionStatus::Connected) {
+        SetLink(LinkState::NotFound, L"automatic attempt, but Windows has not connected the earbuds");
+        co_return;
     }
 
     // After Disconnect (ours or in Windows settings) Windows does not bring the audio back by itself.
@@ -305,7 +314,7 @@ winrt::fire_and_forget Engine::ConnectAsync(bool userRequest) {
     }
 }
 
-winrt::fire_and_forget Engine::WatchDeviceAsync() {
+winrt::Windows::Foundation::IAsyncAction Engine::WatchDeviceAsync() {
     BluetoothDevice device{ nullptr };
     try {
         device = co_await BluetoothDevice::FromBluetoothAddressAsync(m_deviceAddress);
@@ -322,6 +331,13 @@ winrt::fire_and_forget Engine::WatchDeviceAsync() {
     m_deviceStatusToken = m_device.ConnectionStatusChanged([queue, this](BluetoothDevice const& sender, auto&&) {
         bool connected = sender.ConnectionStatus() == BluetoothConnectionStatus::Connected;
         queue.TryEnqueue([this, connected] {
+            if (!connected) {
+                // Windows let go of the earbuds (case, Bluetooth settings, our own Disconnect has
+                // completed): from now on the app follows Windows again
+                m_autoConnect.Stop();
+                if (m_userDisconnected) Log(L"Windows disconnected the earbuds: clearing the user Disconnect");
+                m_userDisconnected = false;
+            }
             bool go = connected && CanAutoConnect();
             Log(L"Windows: ACL {} (link {}, user disconnected {}) -> {}", connected ? L"connected" : L"disconnected",
                 LinkName(m_state.link), m_userDisconnected, go ? L"auto-connect in 1.5 s" : L"ignored");

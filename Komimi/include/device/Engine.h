@@ -67,7 +67,7 @@ public:
 private:
     // userRequest: the user asked to connect, so Bluetooth and the earbuds' audio may be turned on
     winrt::fire_and_forget ConnectAsync(bool userRequest = false);
-    winrt::fire_and_forget WatchDeviceAsync();
+    winrt::Windows::Foundation::IAsyncAction WatchDeviceAsync();
     void WatchRadio();
     bool CanAutoConnect() const;
     void SetLink(LinkState link, std::wstring_view reason); // the reason only goes to the log
@@ -86,7 +86,9 @@ private:
     AncLevels m_confirmedLevels;
     std::optional<XiaomiMma::EqPreset> m_confirmedEq;
     bool m_retriedConnect = false;
-    bool m_userDisconnected = false; // Disconnect() was pressed: no automatic reconnects
+    // Disconnect() was pressed and Windows has not let go of the earbuds yet: no automatic reconnects.
+    // Cleared when Windows reports them disconnected, after that automatic attempts follow Windows.
+    bool m_userDisconnected = false;
 
     // We watch the classic Bluetooth connection to connect to the earbuds
     // as soon as Windows connects them (taken out of the case)
