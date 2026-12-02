@@ -121,6 +121,12 @@ Engine::Engine(winrt::Windows::System::DispatcherQueue uiQueue)
         queue.TryEnqueue([this] {
             Log(L"Earbuds disconnected (ACL {})", AclName(m_device));
             SetLink(LinkState::Disconnected, L"RFCOMM socket closed");
+            // The channel can drop while Windows keeps the earbuds, for example when the earbud that
+            // leads the pair goes into the case and the other one takes over. No Windows event follows,
+            // so reconnect from here; the first attempt waits a moment for the new lead earbud.
+            if (m_device && m_device.ConnectionStatus() == BluetoothConnectionStatus::Connected && CanAutoConnect()) {
+                ScheduleRetry(L"RFCOMM socket closed while Windows has the earbuds");
+            }
         });
     };
 
