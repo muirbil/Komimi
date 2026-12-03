@@ -55,6 +55,10 @@ public:
     std::function<void(bool ok)> OnAncWritten;                              // earbuds' response to SetAnc
     std::function<void(XiaomiMma::EqPreset)> OnEq;                          // current EQ preset
     std::function<void(bool ok)> OnEqWritten;                               // earbuds' response to SetEq
+    // The earbuds answered GetTargetInfo on the current connection: the first one tells the channel
+    // really works (an open socket alone does not), later ones answer the keepalive
+    std::function<void()> OnTargetInfoReply;
+    // The channel is gone: closed by the earbuds, a read failed or a write failed. Not called after Close().
     std::function<void()> OnDisconnected;
     // Debugging: sent frames (outgoing = true) and received bytes exactly as they came from the socket
     std::function<void(bool outgoing, std::vector<uint8_t> const& bytes)> OnRawBytes;
@@ -118,7 +122,8 @@ public:
         co_return best;
     }
 
-    // false = the earbuds are not paired, off or in the case
+    // false = the earbuds are not paired, off or in the case.
+    // true = the socket is open and GetTargetInfo is sent; OnTargetInfoReply tells that the earbuds answer.
     winrt::Windows::Foundation::IAsyncOperation<bool> ConnectAsync(uint64_t address) {
         using namespace winrt::Windows::Devices::Bluetooth;
         using namespace winrt::Windows::Devices::Bluetooth::Rfcomm;
@@ -195,7 +200,7 @@ public:
         Send(XiaomiMma::SetEq(sn, preset));
         Send(XiaomiMma::GetDeviceConfig(NextSn(), { XiaomiMma::ConfigId::EqPreset })); // read it back → OnEq
     }
-    void RequestBattery() { Send(XiaomiMma::GetTargetInfo(NextSn())); }
+    void RequestBattery() { Send(XiaomiMma::GetTargetInfo(NextSn())); } // the answer also comes to OnTargetInfoReply
     void RequestAnc() { Send(XiaomiMma::GetDeviceRunInfo(NextSn())); }
     void RequestAncLevel() { Send(XiaomiMma::GetDeviceConfig(NextSn(), { XiaomiMma::ConfigId::NoiseLevel })); }
 
@@ -233,7 +238,7 @@ private:
                 std::vector<uint8_t> buf(n);
                 reader.ReadBytes(buf);
                 if (OnRawBytes) OnRawBytes(false, buf);
-                for (auto& p : framer.Feed(buf)) Handle(p);
+                for (auto& p : framer.Feed(buf)) Handle(p, generation);
             }
         }
         catch (winrt::hresult_error const& ex) {
@@ -245,11 +250,16 @@ private:
         if (current && m_connected.exchange(false) && OnDisconnected) OnDisconnected();
     }
 
-    void Handle(XiaomiMma::Packet const& p) {
+    void Handle(XiaomiMma::Packet const& p, uint32_t generation) {
         // Commands from the earbuds (0x0E, 0xF4) need an acknowledgement, otherwise they keep repeating them.
         if (p.isCommand && p.needsResponse) Send(XiaomiMma::BuildResponse(p.opcode, p.sn, 0));
 
         if (!p.isCommand) {
+            // Any answer proves the channel works, whatever its status
+            if (p.opcode == XiaomiMma::OpCode::GetTargetInfo && generation == m_generation && OnTargetInfoReply) {
+                OnTargetInfoReply();
+            }
+
             // The result of SetAnc is the response to 0x08 (the actual switch)
             if (p.opcode == XiaomiMma::OpCode::SetTargetInfo && OnAncWritten) OnAncWritten(p.status == 0);
 
@@ -285,29 +295,49 @@ private:
         for (;;) {
             std::vector<uint8_t> frame;
             winrt::Windows::Storage::Streams::DataWriter writer{ nullptr };
+            uint32_t generation = 0;
             {
                 std::lock_guard lock(m_mutex);
                 if (m_queue.empty() || !m_connected || !m_writer) { m_queue.clear(); m_writing = false; co_return; }
                 frame = std::move(m_queue.front());
                 m_queue.pop_front();
                 writer = m_writer;
+                generation = m_generation;
             }
             if (OnRawBytes) OnRawBytes(true, frame);
+            bool failed = false;
             try {
                 writer.WriteBytes(frame);
                 co_await writer.StoreAsync();
             }
             catch (winrt::hresult_error const& ex) {
-                // The read loop is not told: the socket may stay "connected" with writes going nowhere
                 Trace(std::format(L"RFCOMM: write failed: 0x{:08X} {}", static_cast<uint32_t>(ex.code()), ex.message().c_str()));
-                std::lock_guard lock(m_mutex);
-                m_queue.clear(); m_writing = false; co_return;
+                failed = true;
             }
             catch (...) {
-                std::lock_guard lock(m_mutex);
-                m_queue.clear(); m_writing = false; co_return;
+                Trace(L"RFCOMM: write failed");
+                failed = true;
+            }
+            if (failed) {
+                {
+                    std::lock_guard lock(m_mutex);
+                    m_queue.clear();
+                    m_writing = false;
+                }
+                // The read loop may never notice, leaving a socket that looks connected with commands going
+                // nowhere, so a failed write ends the connection the same way a failed read does
+                Drop(generation);
+                co_return;
             }
         }
+    }
+
+    // The connection broke on our side: close it and report it once, unless it was already replaced or closed
+    void Drop(uint32_t generation) {
+        if (generation != m_generation || !m_connected.exchange(false)) return;
+        Trace(L"RFCOMM: closing the socket after a failed write");
+        Close(); // also makes the read loop of this connection end without reporting it again
+        if (OnDisconnected) OnDisconnected();
     }
 
     uint8_t NextSn() { return uint8_t(++m_sn); }

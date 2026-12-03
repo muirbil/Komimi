@@ -75,6 +75,10 @@ private:
     void ScheduleRetry(std::wstring_view why); // the next automatic attempt with a growing delay, up to a limit
     // The channel is gone: retry only while Bluetooth is on and Windows has the earbuds connected
     void RetryIfWindowsHasEarbuds(std::wstring_view why);
+    void LinkLost(std::wstring_view why); // Disconnected, then a retry if Windows still has the earbuds
+    void OnTargetInfoReply();
+    void FinishConnect(); // the earbuds answered on the new socket: Connected
+    void KeepaliveTick();
     void ResetRetries(std::wstring_view why);
     void SetLink(LinkState link, std::wstring_view reason); // the reason only goes to the log
     void FinishAncRequest(bool ok);
@@ -85,6 +89,12 @@ private:
     winrt::Windows::System::DispatcherQueueTimer m_ancTimeout{ nullptr };
     winrt::Windows::System::DispatcherQueueTimer m_eqTimeout{ nullptr };
     winrt::Windows::System::DispatcherQueueTimer m_autoConnect{ nullptr };
+    winrt::Windows::System::DispatcherQueueTimer m_firstReplyTimeout{ nullptr };
+    winrt::Windows::System::DispatcherQueueTimer m_keepalive{ nullptr };
+    bool m_firstReply = false;       // the earbuds answered GetTargetInfo during the current attempt
+    bool m_keepalivePending = false; // a keepalive was sent and has not been answered yet
+    int m_keepaliveMissed = 0;       // keepalives in a row that got no answer
+    std::chrono::steady_clock::time_point m_keepaliveSentAt{};
     uint64_t m_deviceAddress = 0; // 0 = the earbuds have not been found among paired devices yet
     EarbudsState m_state;
     // Last state confirmed by the earbuds: we roll back to it if a command fails

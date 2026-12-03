@@ -23,6 +23,12 @@ namespace {
     constexpr std::chrono::milliseconds kMaxRetryDelay = 30s;
     // A freshly turned on adapter needs a moment before it can open connections
     constexpr auto kBluetoothStartDelay = 2s;
+    // An open socket does not mean the earbuds answer: Connected only after the reply to GetTargetInfo
+    constexpr auto kFirstReplyTimeout = 3s;
+    // GetTargetInfo every 30 s; the channel counts as lost after 2 unanswered in a row, because
+    // a single one can go unanswered during a call or while the earbuds hand over the lead
+    constexpr auto kKeepaliveInterval = 30s;
+    constexpr int kKeepaliveMaxMissed = 2;
 
     // nullptr if there is no Bluetooth adapter (or the Bluetooth service is not running)
     winrt::Windows::Foundation::IAsyncOperation<Radio> FindBluetoothRadioAsync() {
@@ -117,16 +123,32 @@ Engine::Engine(winrt::Windows::System::DispatcherQueue uiQueue)
         Log(L"{} {}", outgoing ? L">>" : L"<<", hex);
     };
     m_client->OnLog = [](std::wstring const& text) { Log(L"{}", text); };
+    m_client->OnTargetInfoReply = [queue, this] {
+        queue.TryEnqueue([this] { OnTargetInfoReply(); });
+    };
     m_client->OnDisconnected = [queue, this] {
         queue.TryEnqueue([this] {
             Log(L"Earbuds disconnected (ACL {})", AclName(m_device));
-            SetLink(LinkState::Disconnected, L"RFCOMM socket closed");
             // The channel can drop while Windows keeps the earbuds, for example when the earbud that
             // leads the pair goes into the case and the other one takes over. No Windows event follows,
             // so reconnect from here; the first attempt waits a moment for the new lead earbud.
-            RetryIfWindowsHasEarbuds(L"RFCOMM socket closed");
+            LinkLost(L"RFCOMM socket closed");
         });
     };
+
+    m_firstReplyTimeout = m_uiQueue.CreateTimer();
+    m_firstReplyTimeout.Interval(kFirstReplyTimeout);
+    m_firstReplyTimeout.IsRepeating(false);
+    m_firstReplyTimeout.Tick([this](auto&&, auto&&) {
+        if (m_state.link != LinkState::Connecting) return;
+        Log(L"No reply to GetTargetInfo within {} s: closing the socket", kFirstReplyTimeout.count());
+        m_client->Close();
+        LinkLost(L"the earbuds did not answer on the new socket");
+    });
+    m_keepalive = m_uiQueue.CreateTimer();
+    m_keepalive.Interval(kKeepaliveInterval);
+    m_keepalive.IsRepeating(true);
+    m_keepalive.Tick([this](auto&&, auto&&) { KeepaliveTick(); });
 
     m_ancTimeout = m_uiQueue.CreateTimer();
     m_ancTimeout.Interval(kAncResponseTimeout);
@@ -163,6 +185,8 @@ Engine::~Engine() {
     m_ancTimeout.Stop();
     m_eqTimeout.Stop();
     m_autoConnect.Stop();
+    m_firstReplyTimeout.Stop();
+    m_keepalive.Stop();
     if (m_device) m_device.ConnectionStatusChanged(m_deviceStatusToken);
     if (m_radio) m_radio.StateChanged(m_radioStateToken);
     m_client->Close();
@@ -330,6 +354,7 @@ winrt::fire_and_forget Engine::ConnectAsync(bool userRequest) {
     }
 
     bool ok = false;
+    m_firstReply = false; // the reply may come before this coroutine is back on the UI thread
     try {
         ok = co_await m_client->ConnectAsync(m_deviceAddress);
     }
@@ -338,14 +363,80 @@ winrt::fire_and_forget Engine::ConnectAsync(bool userRequest) {
     }
     co_await winrt::resume_foreground(m_uiQueue);
 
-    Log(L"Connect: {}", ok ? L"ok" : L"failed");
-    SetLink(ok ? LinkState::Connected : LinkState::Disconnected, ok ? L"RFCOMM socket opened" : L"RFCOMM did not open");
+    if (!ok) {
+        Log(L"Connect: failed");
+        // Windows considers the earbuds connected but RFCOMM did not open: the channel has not been
+        // released yet (the previous copy of the app has just closed it) or the earbuds are still
+        // settling after leaving the case. Try again with a growing delay, up to a limit.
+        LinkLost(L"RFCOMM did not open");
+        co_return;
+    }
+    if (m_state.link != LinkState::Connecting) {
+        // The new socket closed before we got here; OnDisconnected has already dealt with it
+        Log(L"Connect: socket open, but the link is already {}", LinkName(m_state.link));
+        co_return;
+    }
+    if (m_firstReply) {
+        FinishConnect();
+        co_return;
+    }
+    Log(L"Connect: socket open, waiting for the reply to GetTargetInfo");
+    m_firstReplyTimeout.Start();
+}
 
-    // Windows considers the earbuds connected but RFCOMM did not open: the channel has not been
-    // released yet (the previous copy of the app has just closed it) or the earbuds are still
-    // settling after leaving the case. Try again with a growing delay, up to a limit.
-    if (ok) ResetRetries(L"connected");
-    else RetryIfWindowsHasEarbuds(L"RFCOMM did not open");
+void Engine::OnTargetInfoReply() {
+    if (m_state.link == LinkState::Connecting) {
+        m_firstReply = true;
+        // Not running yet = ConnectAsync has not seen the open socket yet and finishes the connection itself
+        if (m_firstReplyTimeout.IsRunning()) {
+            m_firstReplyTimeout.Stop();
+            FinishConnect();
+        }
+        return;
+    }
+    if (m_state.link != LinkState::Connected) return;
+    if (m_keepalivePending) {
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - m_keepaliveSentAt).count();
+        if (m_keepaliveMissed) Log(L"Keepalive: reply in {} ms, after {} missed", ms, m_keepaliveMissed);
+        else Log(L"Keepalive: reply in {} ms", ms);
+    }
+    m_keepalivePending = false;
+    m_keepaliveMissed = 0;
+}
+
+void Engine::FinishConnect() {
+    SetLink(LinkState::Connected, L"the earbuds answered GetTargetInfo");
+    ResetRetries(L"connected");
+    m_keepalivePending = false;
+    m_keepaliveMissed = 0;
+    m_keepalive.Start();
+}
+
+void Engine::KeepaliveTick() {
+    if (m_state.link != LinkState::Connected) {
+        m_keepalive.Stop();
+        return;
+    }
+    if (m_keepalivePending) {
+        ++m_keepaliveMissed;
+        Log(L"Keepalive: no reply, missed {} in a row", m_keepaliveMissed);
+        if (m_keepaliveMissed >= kKeepaliveMaxMissed) {
+            Log(L"Keepalive: closing the socket");
+            m_client->Close(); // does not call OnDisconnected
+            LinkLost(L"the earbuds stopped answering the keepalive");
+            return;
+        }
+    }
+    m_keepalivePending = true;
+    m_keepaliveSentAt = std::chrono::steady_clock::now();
+    Log(L"Keepalive: sent");
+    m_client->RequestBattery(); // GetTargetInfo: the answer also refreshes the battery
+}
+
+void Engine::LinkLost(std::wstring_view why) {
+    SetLink(LinkState::Disconnected, why);
+    RetryIfWindowsHasEarbuds(why);
 }
 
 winrt::Windows::Foundation::IAsyncAction Engine::WatchDeviceAsync() {
@@ -491,6 +582,8 @@ void Engine::FinishAncRequest(bool ok) {
 void Engine::SetLink(LinkState link, std::wstring_view reason) {
     Log(L"Link {} -> {}: {}", LinkName(m_state.link), LinkName(link), reason);
     m_state.link = link;
+    if (link != LinkState::Connecting) m_firstReplyTimeout.Stop();
+    if (link != LinkState::Connected) m_keepalive.Stop();
     if (link == LinkState::Connected) {
         m_state.error = EngineError::None;
     }
