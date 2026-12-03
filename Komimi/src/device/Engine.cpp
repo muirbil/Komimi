@@ -124,9 +124,7 @@ Engine::Engine(winrt::Windows::System::DispatcherQueue uiQueue)
             // The channel can drop while Windows keeps the earbuds, for example when the earbud that
             // leads the pair goes into the case and the other one takes over. No Windows event follows,
             // so reconnect from here; the first attempt waits a moment for the new lead earbud.
-            if (m_device && m_device.ConnectionStatus() == BluetoothConnectionStatus::Connected && CanAutoConnect()) {
-                ScheduleRetry(L"RFCOMM socket closed while Windows has the earbuds");
-            }
+            RetryIfWindowsHasEarbuds(L"RFCOMM socket closed");
         });
     };
 
@@ -217,6 +215,19 @@ void Engine::ScheduleRetry(std::wstring_view why) {
     ++m_retryCount;
     Log(L"Retry {}/{} in {} ms after {}", m_retryCount, kMaxRetries, delay.count(), why);
     StartAutoConnect(delay);
+}
+
+void Engine::RetryIfWindowsHasEarbuds(std::wstring_view why) {
+    // Turning Bluetooth off closes the socket a moment before Windows reports the radio off, so the
+    // radio is checked here and its off event also cancels a retry that is already scheduled
+    bool radioOn = !m_radio || m_radio.State() == RadioState::On;
+    bool aclConnected = m_device && m_device.ConnectionStatus() == BluetoothConnectionStatus::Connected;
+    if (radioOn && aclConnected && CanAutoConnect()) {
+        ScheduleRetry(why);
+        return;
+    }
+    Log(L"No retry after {}: Bluetooth {}, ACL {}, user disconnected {}", why, radioOn ? L"on" : L"off",
+        AclName(m_device), m_userDisconnected);
 }
 
 void Engine::ResetRetries(std::wstring_view why) {
@@ -333,16 +344,8 @@ winrt::fire_and_forget Engine::ConnectAsync(bool userRequest) {
     // Windows considers the earbuds connected but RFCOMM did not open: the channel has not been
     // released yet (the previous copy of the app has just closed it) or the earbuds are still
     // settling after leaving the case. Try again with a growing delay, up to a limit.
-    bool aclConnected = m_device && m_device.ConnectionStatus() == BluetoothConnectionStatus::Connected;
-    if (ok) {
-        ResetRetries(L"connected");
-    }
-    else if (aclConnected) {
-        ScheduleRetry(L"RFCOMM did not open");
-    }
-    else {
-        Log(L"No retry: ACL {}", AclName(m_device));
-    }
+    if (ok) ResetRetries(L"connected");
+    else RetryIfWindowsHasEarbuds(L"RFCOMM did not open");
 }
 
 winrt::Windows::Foundation::IAsyncAction Engine::WatchDeviceAsync() {
@@ -393,6 +396,11 @@ void Engine::WatchRadio() {
             Log(L"Windows: Bluetooth {} (link {}, user disconnected {})", on ? L"on" : L"off",
                 LinkName(m_state.link), m_userDisconnected);
             if (!on) {
+                // Nothing to connect to until it is back on, and the on event starts an attempt itself
+                if (m_autoConnect.IsRunning()) {
+                    m_autoConnect.Stop();
+                    Log(L"Scheduled attempt cancelled: Bluetooth is off");
+                }
                 if (m_state.link == LinkState::Connecting) return; // our own attempt deals with it
                 m_state.error = EngineError::BluetoothOff;
                 NotifyChanged();

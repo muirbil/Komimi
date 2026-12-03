@@ -73,6 +73,8 @@ private:
     bool CanAutoConnect() const;
     void StartAutoConnect(std::chrono::milliseconds delay);
     void ScheduleRetry(std::wstring_view why); // the next automatic attempt with a growing delay, up to a limit
+    // The channel is gone: retry only while Bluetooth is on and Windows has the earbuds connected
+    void RetryIfWindowsHasEarbuds(std::wstring_view why);
     void ResetRetries(std::wstring_view why);
     void SetLink(LinkState link, std::wstring_view reason); // the reason only goes to the log
     void FinishAncRequest(bool ok);
