@@ -263,7 +263,7 @@ winrt::fire_and_forget Engine::ConnectAsync(bool userRequest) {
         if (!on) {
             Log(L"Bluetooth is off");
             m_state.error = EngineError::BluetoothOff;
-            SetLink(LinkState::NotFound, L"Bluetooth is off");
+            SetLink(LinkState::Disconnected, L"Bluetooth is off");
             co_return;
         }
     }
@@ -294,7 +294,7 @@ winrt::fire_and_forget Engine::ConnectAsync(bool userRequest) {
     // Automatic attempts only follow Windows. Opening RFCOMM pages the earbuds, so an attempt while
     // Windows has them disconnected could pull them back after Disconnect or away from a phone.
     if (!userRequest && m_device && m_device.ConnectionStatus() != BluetoothConnectionStatus::Connected) {
-        SetLink(LinkState::NotFound, L"automatic attempt, but Windows has not connected the earbuds");
+        SetLink(LinkState::Disconnected, L"automatic attempt, but Windows has not connected the earbuds");
         co_return;
     }
 
@@ -328,7 +328,7 @@ winrt::fire_and_forget Engine::ConnectAsync(bool userRequest) {
     co_await winrt::resume_foreground(m_uiQueue);
 
     Log(L"Connect: {}", ok ? L"ok" : L"failed");
-    SetLink(ok ? LinkState::Connected : LinkState::NotFound, ok ? L"RFCOMM socket opened" : L"RFCOMM did not open");
+    SetLink(ok ? LinkState::Connected : LinkState::Disconnected, ok ? L"RFCOMM socket opened" : L"RFCOMM did not open");
 
     // Windows considers the earbuds connected but RFCOMM did not open: the channel has not been
     // released yet (the previous copy of the app has just closed it) or the earbuds are still

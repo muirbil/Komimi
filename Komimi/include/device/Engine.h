@@ -12,10 +12,10 @@
 #include "device/XiaomiBudsClient.h"
 
 enum class LinkState {
-    Disconnected, // was connected and the link dropped
+    Disconnected, // no channel to the earbuds: the link dropped, an attempt failed or Windows does not have them
     Connecting,
     Connected,
-    NotFound,     // could not connect: earbuds in the case, off or not paired
+    NotFound,     // the earbuds are not among the devices paired with Windows
 };
 
 // A code, not text: translating it is the UI's job
@@ -31,7 +31,7 @@ using AncLevels = std::array<std::optional<uint8_t>, 3>;
 
 // Everything the UI knows about the earbuds.
 struct EarbudsState {
-    LinkState link = LinkState::NotFound;
+    LinkState link = LinkState::Disconnected;
     std::optional<BudsConstants::Xiaomi::Buds6Lite::AncModes> anc; // actual mode; nullopt = not known yet
     AncLevels ancLevels;                                            // nullopt = level of this mode not known yet
     bool ancPending = false;                                        // command sent, waiting for the response
